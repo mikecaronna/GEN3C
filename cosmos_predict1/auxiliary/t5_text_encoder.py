@@ -108,6 +108,80 @@ class CosmosT5TextEncoder(torch.nn.Module):
         return encoded_text, attn_mask
 
 
+class CosmosT5TextEncoderCPU(torch.nn.Module):
+    """Handles T5 text encoding operations on CPU (for Blackwell GPU compatibility)."""
+
+    def __init__(self, model_name: str = "google-t5/t5-11b", output_device: str = "cuda", cache_dir: str = "~/.cache"):
+        """Initializes the T5 tokenizer and encoder on CPU with output to specified device.
+
+        Args:
+            model_name: The name of the T5 model to use.
+            output_device: The device to send outputs to (usually "cuda").
+            cache_dir: Cache directory for the model.
+        """
+        super().__init__()
+        try:
+            self.tokenizer = T5TokenizerFast.from_pretrained(cache_dir, cache_dir=cache_dir)
+            # Load model on CPU to avoid Blackwell CUDA kernel issues
+            log.info("Loading T5 encoder on CPU (Blackwell compatibility mode)")
+            self.text_encoder = T5EncoderModel.from_pretrained(cache_dir, cache_dir=cache_dir).to("cpu")
+        except Exception as e:
+            log.warning(f"Failed to load T5 model using cache_dir '{cache_dir}', falling back to default location: {e}")
+            self.tokenizer = T5TokenizerFast.from_pretrained(model_name)
+            self.text_encoder = T5EncoderModel.from_pretrained(model_name).to("cpu")
+        self.text_encoder.eval()
+        self.output_device = output_device
+
+    @torch.inference_mode()
+    def encode_prompts(
+        self, prompts: Union[str, List[str]], max_length: int = 512
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encodes text prompts on CPU and returns results on output device.
+
+        Args:
+            prompts: Input text to encode. Can be a single string or a list of strings.
+            max_length: Maximum sequence length for tokenization and padding.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: A tuple containing:
+                - Encoded text embeddings of shape (batch_size, max_length, hidden_size) on output_device
+                - Attention mask of shape (batch_size, max_length) as boolean tensor on output_device
+        """
+        if isinstance(prompts, str):
+            prompts = [prompts]
+
+        if not prompts:
+            raise ValueError("The input prompt list is empty.")
+
+        batch_encoding = self.tokenizer.batch_encode_plus(
+            prompts,
+            return_tensors="pt",
+            truncation=True,
+            padding="max_length",
+            max_length=max_length,
+            return_length=True,
+            return_offsets_mapping=False,
+        )
+
+        # Keep inputs on CPU
+        input_ids = batch_encoding.input_ids.to("cpu")
+        attn_mask = batch_encoding.attention_mask.to("cpu")
+
+        # Run encoding on CPU
+        log.info(f"Encoding {len(prompts)} prompt(s) on CPU...")
+        outputs = self.text_encoder(input_ids=input_ids, attention_mask=attn_mask)
+
+        encoded_text = outputs.last_hidden_state
+        lengths = attn_mask.sum(dim=1).cpu()
+
+        for batch_id in range(encoded_text.shape[0]):
+            encoded_text[batch_id][lengths[batch_id] :] = 0
+
+        # Move results to output device (GPU)
+        log.info(f"Moving encoded text embeddings to {self.output_device}")
+        return encoded_text.to(self.output_device), attn_mask.to(self.output_device)
+
+
 class DummyT5TextEncoder(torch.nn.Module):
     def __init__(self, device: str = "cuda"):
         super().__init__()
@@ -124,7 +198,7 @@ class DummyT5TextEncoder(torch.nn.Module):
             raise ValueError("The input prompt list is empty.")
 
         batch_size = len(prompts)
-    
+
         dummy_text_embedding = torch.zeros(batch_size, max_length, 1024, device=self.device)
         dummy_text_mask = torch.zeros(batch_size, max_length, device=self.device, dtype=torch.bool)
         dummy_text_mask[0] = True

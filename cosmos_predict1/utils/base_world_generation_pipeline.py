@@ -22,7 +22,8 @@ import numpy as np
 import torch
 
 from cosmos_predict1.auxiliary.guardrail.common import presets as guardrail_presets
-from cosmos_predict1.auxiliary.t5_text_encoder import CosmosT5TextEncoder, DummyT5TextEncoder
+from cosmos_predict1.auxiliary.t5_text_encoder import CosmosT5TextEncoder, CosmosT5TextEncoderCPU, DummyT5TextEncoder
+from cosmos_predict1.utils import log
 
 
 class BaseWorldGenerationPipeline(ABC):
@@ -127,7 +128,45 @@ class BaseWorldGenerationPipeline(ABC):
         if self.disable_prompt_encoder:
             self.text_encoder = DummyT5TextEncoder(device="cuda")
         else:
-            self.text_encoder = CosmosT5TextEncoder(cache_dir=os.path.join(self.checkpoint_dir, "google-t5/t5-11b"))
+            # Auto-detect GPU and choose appropriate encoder
+            # Blackwell GPUs (sm_120) require CPU-based T5 encoder due to incomplete kernel coverage
+            gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
+            is_blackwell = "blackwell" in gpu_name.lower() or self._is_blackwell_gpu()
+
+            if is_blackwell:
+                log.info("Detected Blackwell GPU - using CPU-based T5 encoder for compatibility")
+                self.text_encoder = CosmosT5TextEncoderCPU(
+                    cache_dir=os.path.join(self.checkpoint_dir, "google-t5/t5-11b"),
+                    output_device="cuda"
+                )
+            else:
+                log.info("Using GPU-based T5 encoder")
+                self.text_encoder = CosmosT5TextEncoder(
+                    cache_dir=os.path.join(self.checkpoint_dir, "google-t5/t5-11b"),
+                    device="cuda"
+                )
+
+    def _is_blackwell_gpu(self):
+        """Check if current GPU is Blackwell architecture (compute capability 12.0, sm_120).
+
+        Returns:
+            bool: True if Blackwell GPU detected, False otherwise
+        """
+        if not torch.cuda.is_available():
+            return False
+
+        try:
+            # Get compute capability
+            capability = torch.cuda.get_device_capability(0)
+            major, minor = capability
+
+            # Blackwell is compute capability 12.0 (sm_120)
+            if major == 12 and minor == 0:
+                return True
+        except Exception:
+            pass
+
+        return False
 
     def _load_text_guardrail(self):
         """Load text safety classifier models.

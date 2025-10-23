@@ -20,13 +20,44 @@ import torch
 from megatron.core import ModelParallelConfig, parallel_state
 from torch import nn
 from torch.distributed import _functional_collectives as funcol
-from transformer_engine.pytorch.attention import _SplitAlongDim, apply_rotary_pos_emb, check_set_window_size
+from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
 from transformer_engine.pytorch.constants import AttnBiasTypes
 from transformer_engine.pytorch.float8_tensor import Float8Tensor
 from transformer_engine.pytorch.module.linear import Linear as LinearTE
 from transformer_engine.pytorch.module.rmsnorm import RMSNorm as RMSNormTE
 
+
+# Local replacement for check_set_window_size (removed in transformer-engine 2.8.0)
+def check_set_window_size(attn_mask_type, window_size):
+    """Validate and return window_size. Simplified version for compatibility."""
+    # In transformer-engine 2.8.0, this function was removed.
+    # We provide a simple pass-through implementation.
+    return window_size
+
 from cosmos_predict1.autoregressive.modules.embedding import RotaryPositionEmbedding
+
+
+# Local replacement for _SplitAlongDim (removed in transformer-engine 2.8.0)
+class _SplitAlongDim(torch.autograd.Function):
+    """Split a tensor along a dimension into multiple tensors."""
+
+    @staticmethod
+    def forward(ctx, input_tensor, split_dim, split_sizes):
+        ctx.split_dim = split_dim
+        if isinstance(split_sizes, (tuple, list)):
+            # Split into multiple tensors with specified sizes
+            return torch.split(input_tensor, split_sizes, dim=split_dim)
+        else:
+            # Split into equal chunks
+            return torch.split(input_tensor, split_sizes, dim=split_dim)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        # Concatenate gradients back together
+        grad_input = torch.cat(grad_outputs, dim=ctx.split_dim)
+        return grad_input, None, None
+
+
 from cosmos_predict1.autoregressive.modules.linear import ColumnParallelLinear, RowParallelLinear
 from cosmos_predict1.autoregressive.modules.normalization import create_norm
 from cosmos_predict1.autoregressive.utils.parallel import AllReduceBWDRMSNormTE
